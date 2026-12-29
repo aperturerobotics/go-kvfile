@@ -1,6 +1,7 @@
 package kvfile
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"io"
@@ -12,16 +13,35 @@ import (
 	"github.com/pkg/errors"
 )
 
+// indexWriteBufferSize is the buffer size used by WriteIndex to batch index writes.
+const indexWriteBufferSize = 64 << 10
+
+// indexWriterPool reuses 64 KiB buffered writers across WriteIndex calls.
+var indexWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, indexWriteBufferSize)
+	},
+}
+
 // Writer allows progressively writing values to a kvfile.
 // The index will be written once the writer is closed (flushed).
 // Note: keys must not contain duplicates or an error will be returned.
-// Concurrency safe.
+// Concurrency safe: mtx serializes single-writer I/O across WriteValue,
+// SetReach, Len, GetPos, and Close. go-kvfile does not depend on util/csync,
+// so callers that need cancelable waits while a write blocks must supply a
+// context-aware io.Writer or serialize writes externally.
 type Writer struct {
+	// out is the underlying writer for values and the trailing index.
 	out io.Writer
+	// mtx serializes single-writer I/O and guards buf, idx, pos, and fin.
 	mtx sync.Mutex
+	// buf is the reusable copy buffer for WriteValue.
 	buf []byte
+	// idx holds pending index entries until Close flushes them.
 	idx []*IndexEntry
+	// pos is the total number of bytes written to out.
 	pos uint64
+	// fin reports whether Close has run or a write error closed the writer.
 	fin bool
 }
 
@@ -105,6 +125,8 @@ func (w *Writer) SetReach(i int, reach uint64) error {
 
 // GetPos returns the current write position (written size).
 func (w *Writer) GetPos() uint64 {
+	w.mtx.Lock()
+	defer w.mtx.Unlock()
 	return w.pos
 }
 
@@ -168,7 +190,17 @@ func Write(writer io.Writer, keys [][]byte, writeValue WriteValueFunc) error {
 // pos is the position the writer is located at in the file.
 // returns the number of bytes written (end pos - pos).
 func WriteIndex(writer io.Writer, index []*IndexEntry, pos uint64) (uint64, error) {
+	// Reuse a pooled 64 KiB buffered writer unless the caller already supplied one.
 	startPos := pos
+	bw, ok := writer.(*bufio.Writer)
+	if !ok || bw.Size() < indexWriteBufferSize {
+		bw = indexWriterPool.Get().(*bufio.Writer)
+		bw.Reset(writer)
+		defer func() {
+			bw.Reset(nil)
+			indexWriterPool.Put(bw)
+		}()
+	}
 
 	// sort the index entries
 	slices.SortStableFunc(index, func(a, b *IndexEntry) int {
@@ -197,10 +229,10 @@ func WriteIndex(writer io.Writer, index []*IndexEntry, pos uint64) (uint64, erro
 			return pos - startPos, err
 		}
 
-		// write all of buf to writer
+		// write all of buf to the buffered writer
 		var nw int
 		for nw < len(buf) {
-			n, err := writer.Write(buf[nw:])
+			n, err := bw.Write(buf[nw:])
 			if err != nil {
 				return pos - startPos, err
 			}
@@ -230,7 +262,7 @@ func WriteIndex(writer io.Writer, index []*IndexEntry, pos uint64) (uint64, erro
 		buf = protobuf_go_lite.AppendVarint(buf, uint64(entrySizeBytes))
 		nw = 0
 		for nw < len(buf) {
-			n, err := writer.Write(buf[nw:])
+			n, err := bw.Write(buf[nw:])
 			if err != nil {
 				return pos - startPos, err
 			}
@@ -258,7 +290,7 @@ func WriteIndex(writer io.Writer, index []*IndexEntry, pos uint64) (uint64, erro
 		buf = binary.LittleEndian.AppendUint64(buf[:0], entryPos)
 		var nw int
 		for nw < len(buf) {
-			n, err := writer.Write(buf[nw:])
+			n, err := bw.Write(buf[nw:])
 			if err != nil {
 				return pos - startPos, err
 			}
@@ -273,6 +305,11 @@ func WriteIndex(writer io.Writer, index []*IndexEntry, pos uint64) (uint64, erro
 			nw += n
 			pos += uint64(n)
 		}
+	}
+
+	// Flush the buffered index before reporting completion.
+	if err := bw.Flush(); err != nil {
+		return pos - startPos, err
 	}
 
 	return pos - startPos, nil

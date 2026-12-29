@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/pkg/errors"
@@ -407,4 +408,181 @@ func TestWriter(t *testing.T) {
 	if prefixIdx != 0 || !bytes.Equal(prefixEntry.GetKey(), []byte("test-1")) {
 		t.Fatalf("search prefix last=false failed: %v %v", prefixIdx, string(prefixEntry.GetKey()))
 	}
+}
+
+type countingWriter struct {
+	buf    bytes.Buffer
+	writes int
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.buf.Write(p)
+}
+
+func buildBenchKVFile(b *testing.B, count int) ([]byte, [][]byte) {
+	b.Helper()
+	var buf bytes.Buffer
+	wr := NewWriter(&buf)
+	keys := make([][]byte, count)
+	val := bytes.Repeat([]byte("v"), 32)
+	for i := range count {
+		k := []byte("key-" + strconv.Itoa(100000+i))
+		keys[i] = k
+		if err := wr.WriteValue(k, bytes.NewReader(val)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := wr.Close(); err != nil {
+		b.Fatal(err)
+	}
+	return buf.Bytes(), keys
+}
+
+type failWriter struct {
+	err error
+}
+
+func (w *failWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestWriteIndexBuffered(t *testing.T) {
+	const count = 256
+	entries := make([]*IndexEntry, count)
+	for i := range count {
+		entries[i] = &IndexEntry{
+			Key:    []byte("key-" + strconv.Itoa(1000+i)),
+			Offset: uint64(i * 16),
+			Size:   16,
+		}
+	}
+
+	var cw countingWriter
+	if _, err := WriteIndex(&cw, entries, uint64(count*16)); err != nil {
+		t.Fatal(err)
+	}
+	if cw.writes != 1 {
+		t.Fatalf("expected buffered WriteIndex to issue 1 write, got %d", cw.writes)
+	}
+
+	wantErr := errors.New("flush failed")
+	if _, err := WriteIndex(&failWriter{err: wantErr}, entries[:1], 0); !errors.Is(err, wantErr) {
+		t.Fatalf("expected flush error %v, got %v", wantErr, err)
+	}
+}
+
+func TestReaderConcurrentGet(t *testing.T) {
+	const count = 128
+	var buf bytes.Buffer
+	wr := NewWriter(&buf)
+	keys := make([][]byte, count)
+	for i := range count {
+		k := []byte("key-" + strconv.Itoa(1000+i))
+		keys[i] = k
+		if err := wr.WriteValue(k, bytes.NewReader(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := wr.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rdr, err := BuildReader(bytes.NewReader(buf.Bytes()), uint64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range count {
+				idx := (worker*17 + i) % count
+				got, found, err := rdr.Get(keys[idx])
+				if err != nil || !found || !bytes.Equal(got, keys[idx]) {
+					t.Errorf("worker %d key %q: got=%q found=%v err=%v", worker, keys[idx], got, found, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestWriterGetPosConcurrent(t *testing.T) {
+	var buf bytes.Buffer
+	wr := NewWriter(&buf)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 64 {
+			if err := wr.WriteValue([]byte("k-"+strconv.Itoa(i)), bytes.NewReader([]byte("val"))); err != nil {
+				t.Errorf("write %d: %v", i, err)
+				return
+			}
+		}
+	})
+	for range 64 {
+		_ = wr.GetPos()
+	}
+	wg.Wait()
+	if err := wr.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkReadIndexEntry(b *testing.B) {
+	data, _ := buildBenchKVFile(b, 1024)
+	rdr, err := BuildReader(bytes.NewReader(data), uint64(len(data)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	var i uint64
+	for b.Loop() {
+		if _, err := rdr.ReadIndexEntry(i % 1024); err != nil {
+			b.Fatal(err)
+		}
+		i++
+	}
+}
+
+func BenchmarkReaderGet(b *testing.B) {
+	data, keys := buildBenchKVFile(b, 1024)
+	rdr, err := BuildReader(bytes.NewReader(data), uint64(len(data)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	var i int
+	for b.Loop() {
+		key := keys[i%len(keys)]
+		i++
+		if _, found, err := rdr.Get(key); err != nil || !found {
+			b.Fatalf("get failed: found=%v err=%v", found, err)
+		}
+	}
+}
+
+func BenchmarkWriterClose(b *testing.B) {
+	const count = 1024
+	entries := make([]*IndexEntry, count)
+	for i := range count {
+		entries[i] = &IndexEntry{
+			Key:    []byte("key-" + strconv.Itoa(100000+i)),
+			Offset: uint64(i * 32),
+			Size:   32,
+		}
+	}
+	var cw countingWriter
+	b.ReportAllocs()
+	for b.Loop() {
+		cw.buf.Reset()
+		cw.writes = 0
+		if _, err := WriteIndex(&cw, entries, uint64(count*32)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(cw.writes), "writes/op")
 }

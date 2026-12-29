@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"sync"
 
 	protobuf_go_lite "github.com/aperturerobotics/protobuf-go-lite"
 	"github.com/pkg/errors"
@@ -15,6 +16,31 @@ import (
 // to avoid overflow attacks
 // this is also an upper bound on key length
 const maxIndexEntrySize = 2048
+
+// maxPooledIndexEntryBuf caps pooled scratch buffers for Reader.ReadIndexEntry.
+const maxPooledIndexEntryBuf = 64 << 10
+
+// indexEntryBufPool pools *[]byte scratch buffers for Reader.ReadIndexEntry.
+// One buffer covers the 8-byte offset read, the 10-byte size varint read, and
+// the serialized IndexEntry body without per-probe heap allocations.
+var indexEntryBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, maxIndexEntrySize)
+		return &buf
+	},
+}
+
+// getIndexEntryBuf borrows a scratch buffer from indexEntryBufPool.
+func getIndexEntryBuf() *[]byte {
+	return indexEntryBufPool.Get().(*[]byte)
+}
+
+// putIndexEntryBuf returns bufp to indexEntryBufPool when within the cap.
+func putIndexEntryBuf(bufp *[]byte) {
+	if cap(*bufp) <= maxPooledIndexEntryBuf {
+		indexEntryBufPool.Put(bufp)
+	}
+}
 
 // maxValueSize is the maximum value size we will read
 // currently set to 1GB
@@ -297,36 +323,36 @@ func BuildReaderWithFile(f FileReaderAt) (*Reader, error) {
 
 // ReadIndexEntry reads the index entry at the given index.
 func (r *Reader) ReadIndexEntry(indexEntryIdx uint64) (*IndexEntry, error) {
+	// Validate the index entry offset before borrowing a scratch buffer.
 	if indexEntryIdx >= r.indexEntryCount {
 		return nil, errors.Errorf("out-of-bounds read of index entry: %v > %v", indexEntryIdx, r.indexEntryCount)
 	}
-	// determine the position of the entry in the positions list
-	// Check for overflow before multiplication and addition
 	if indexEntryIdx > (math.MaxUint64-r.indexEntryIndexesPos)/8 {
 		return nil, errors.Errorf("index entry index %v too large, would overflow calculation", indexEntryIdx)
 	}
 	indexEntryLocPos := r.indexEntryIndexesPos + (8 * indexEntryIdx)
-	// read the entry position
-	buf := make([]byte, 8, 10)
+
+	// Borrow one scratch buffer for the offset, varint length, and entry reads.
+	bufp := getIndexEntryBuf()
+	defer putIndexEntryBuf(bufp)
+	buf := *bufp
+	if cap(buf) < 10 {
+		return nil, ErrBufferCapacityTooSmall
+	}
+
+	// Read the entry position.
 	if indexEntryLocPos > uint64(math.MaxInt64) {
 		return nil, errors.Errorf("index entry location position %v overflows int64", indexEntryLocPos)
 	}
-	_, err := r.rd.ReadAt(buf, int64(indexEntryLocPos))
+	_, err := r.rd.ReadAt(buf[:8], int64(indexEntryLocPos))
 	if err != nil {
 		return nil, err
 	}
-	// determine the position of the index entry size varint
-	indexEntrySizePos := binary.LittleEndian.Uint64(buf)
-	// read the index entry size varint
-	// Ensure buffer has capacity before slicing
-	if cap(buf) < 10 {
-		// This should not happen with make([]byte, 8, 10)
-		return nil, ErrBufferCapacityTooSmall
-	}
+
+	// Read the index entry size varint.
+	indexEntrySizePos := binary.LittleEndian.Uint64(buf[:8])
 	buf = buf[:10] //nolint:gosec
-	for i := range buf {
-		buf[i] = 0
-	}
+	clear(buf)
 	if indexEntrySizePos > uint64(math.MaxInt64) {
 		return nil, errors.Errorf("index entry size position %v overflows int64", indexEntrySizePos)
 	}
@@ -334,6 +360,8 @@ func (r *Reader) ReadIndexEntry(indexEntryIdx uint64) (*IndexEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Decode and bound-check the index entry size varint.
 	indexEntrySize, indexEntrySizeLen := protobuf_go_lite.ConsumeVarint(buf)
 	if indexEntrySizeLen < 0 {
 		return nil, errors.Errorf("invalid index entry size varint at %v", indexEntrySizePos)
@@ -341,29 +369,35 @@ func (r *Reader) ReadIndexEntry(indexEntryIdx uint64) (*IndexEntry, error) {
 	if indexEntrySize > maxIndexEntrySize {
 		return nil, errors.Errorf("invalid index entry size at %v: %v > %v", indexEntrySizePos, indexEntrySize, maxIndexEntrySize)
 	}
-	// Check for underflow before subtraction
+
+	// Compute and validate the entry's starting offset.
 	if indexEntrySizePos < indexEntrySize {
 		return nil, errors.Errorf("invalid index entry size %v at %v: larger than its position", indexEntrySize, indexEntrySizePos)
 	}
 	indexEntryPos := indexEntrySizePos - indexEntrySize
-	// Check size before allocating buffer
 	if indexEntrySize > uint64(math.MaxInt) {
-		// Prevent allocating overly large buffer potentially leading to OOM
 		return nil, errors.Errorf("index entry size %v too large to allocate buffer", indexEntrySize)
 	}
-	buf = make([]byte, indexEntrySize)
 	if indexEntryPos > uint64(math.MaxInt64) {
 		return nil, errors.Errorf("index entry position %v overflows int64", indexEntryPos)
 	}
+
+	// Read the serialized index entry into the pooled buffer.
+	if int(indexEntrySize) > cap(*bufp) {
+		grown := make([]byte, indexEntrySize)
+		bufp = &grown
+	}
+	buf = (*bufp)[:indexEntrySize]
 	_, err = r.rd.ReadAt(buf, int64(indexEntryPos))
 	if err != nil {
 		return nil, err
 	}
+
+	// Unmarshal and bounds-check the index entry.
 	indexEntry := &IndexEntry{}
 	if err := indexEntry.UnmarshalVT(buf); err != nil {
 		return nil, errors.Wrapf(err, "invalid index entry at %v", indexEntryPos)
 	}
-	// Check for potential negative indexEntryPos before converting to uint64 (already uint64)
 	if off := indexEntry.GetOffset(); off > indexEntryPos {
 		return nil, errors.Errorf("invalid index entry at %v: offset %v is greater than index entry pos", indexEntryPos, off)
 	}
